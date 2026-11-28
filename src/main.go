@@ -132,7 +132,7 @@ func (toa *TraefikOidcAuth) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 		return
 	}
 
-	if toa.Config.LoginUri != "" && strings.HasPrefix(req.RequestURI, toa.Config.LoginUri) {
+	if toa.isLoginRequest(req) {
 		toa.handleLogin(rw, req, false, "")
 		return
 	}
@@ -141,7 +141,7 @@ func (toa *TraefikOidcAuth) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 
 	if err == nil && session != nil {
 		// Handle logout
-		if strings.HasPrefix(req.RequestURI, toa.Config.LogoutUri) {
+		if toa.isLogoutRequest(req) {
 			toa.handleLogout(rw, req, session)
 			return
 		}
@@ -187,9 +187,23 @@ func (toa *TraefikOidcAuth) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 
 		// Clear the session cookie
 		clearChunkedCookie(toa.Config, rw, req, getSessionCookieName(toa.Config))
+
+		// Without a session there is nothing to log out from. Don't require a login just to log out again.
+		if toa.isLogoutRequest(req) {
+			toa.handleLogoutWithoutSession(rw, req)
+			return
+		}
 	}
 
 	toa.handleUnauthenticated(rw, req)
+}
+
+func (toa *TraefikOidcAuth) isLoginRequest(req *http.Request) bool {
+	return toa.Config.LoginUri != "" && strings.HasPrefix(req.RequestURI, toa.Config.LoginUri)
+}
+
+func (toa *TraefikOidcAuth) isLogoutRequest(req *http.Request) bool {
+	return toa.Config.LogoutUri != "" && strings.HasPrefix(req.RequestURI, toa.Config.LogoutUri)
 }
 
 func (toa *TraefikOidcAuth) sanitizeForUpstream(req *http.Request) {
@@ -554,24 +568,12 @@ func (toa *TraefikOidcAuth) handleLogout(rw http.ResponseWriter, req *http.Reque
 	}
 
 	callbackUri := toa.GetAbsoluteCallbackURL(req).String()
-	redirectUri := utils.EnsureAbsoluteUrl(req, toa.Config.PostLogoutRedirectUri)
 
-	redirectUriFromQuery := req.URL.Query().Get("redirect_uri")
-	if redirectUriFromQuery == "" {
-		redirectUriFromQuery = req.URL.Query().Get("post_logout_redirect_uri")
-	}
-
-	if redirectUriFromQuery != "" {
-		redirectUriFromQuery, err = utils.ValidateRedirectUri(redirectUriFromQuery, toa.Config.ValidPostLogoutRedirectUris, toa.RedirectUriWildcardsEnabled)
-		if err != nil {
-			toa.logger.Log(logging.LevelError, "%s", err.Error())
-			http.Error(rw, err.Error(), http.StatusBadRequest)
-			return
-		}
-
-		if redirectUriFromQuery != "" {
-			redirectUri = utils.EnsureAbsoluteUrl(req, redirectUriFromQuery)
-		}
+	redirectUri, err := toa.getPostLogoutRedirectUri(req)
+	if err != nil {
+		toa.logger.Log(logging.LevelError, "%s", err.Error())
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+		return
 	}
 
 	state := &oidc.OidcState{
@@ -594,6 +596,44 @@ func (toa *TraefikOidcAuth) handleLogout(rw http.ResponseWriter, req *http.Reque
 	}.Encode()
 
 	http.Redirect(rw, req, endSessionURL.String(), http.StatusFound)
+}
+
+// handleLogoutWithoutSession handles a request to the LogoutUri without a valid session, e.g. because it
+// expired or another tab already logged out. There is no id_token_hint to end the session at the provider
+// with, so we just go to the post logout redirect uri. The caller has already cleared the session cookie.
+func (toa *TraefikOidcAuth) handleLogoutWithoutSession(rw http.ResponseWriter, req *http.Request) {
+	toa.logger.Log(logging.LevelInfo, "Logout requested without a valid session. Skipping the logout at the provider.")
+
+	redirectUri, err := toa.getPostLogoutRedirectUri(req)
+	if err != nil {
+		toa.logger.Log(logging.LevelError, "%s", err.Error())
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	http.Redirect(rw, req, redirectUri, http.StatusFound)
+}
+
+// getPostLogoutRedirectUri returns where to go after logging out: the validated redirect_uri or
+// post_logout_redirect_uri from the query, or the configured PostLogoutRedirectUri.
+func (toa *TraefikOidcAuth) getPostLogoutRedirectUri(req *http.Request) (string, error) {
+	redirectUriFromQuery := req.URL.Query().Get("redirect_uri")
+	if redirectUriFromQuery == "" {
+		redirectUriFromQuery = req.URL.Query().Get("post_logout_redirect_uri")
+	}
+
+	if redirectUriFromQuery != "" {
+		validatedUri, err := utils.ValidateRedirectUri(redirectUriFromQuery, toa.Config.ValidPostLogoutRedirectUris, toa.RedirectUriWildcardsEnabled)
+		if err != nil {
+			return "", err
+		}
+
+		if validatedUri != "" {
+			return utils.EnsureAbsoluteUrl(req, validatedUri), nil
+		}
+	}
+
+	return utils.EnsureAbsoluteUrl(req, toa.Config.PostLogoutRedirectUri), nil
 }
 
 func (toa *TraefikOidcAuth) handleUnauthenticated(rw http.ResponseWriter, req *http.Request) {
@@ -711,7 +751,7 @@ func (toa *TraefikOidcAuth) handleLogin(rw http.ResponseWriter, req *http.Reques
 			return
 		}
 
-		if toa.Config.LoginUri != "" && strings.HasPrefix(req.RequestURI, toa.Config.LoginUri) && redirectUriFromQuery != "" {
+		if toa.isLoginRequest(req) && redirectUriFromQuery != "" {
 			redirectUrl = redirectUriFromQuery
 		} else if toa.Config.PostLoginRedirectUri != "" {
 			redirectUrl = utils.EnsureAbsoluteUrl(req, toa.Config.PostLoginRedirectUri)
@@ -720,7 +760,7 @@ func (toa *TraefikOidcAuth) handleLogin(rw http.ResponseWriter, req *http.Reques
 			redirectUrl = fmt.Sprintf("%s%s", host, req.RequestURI)
 
 			// Special case: If someone just calls /login but doesn't provide a redirect_uri, we go to / instead of /login again.
-			if toa.Config.LoginUri != "" && strings.HasPrefix(req.RequestURI, toa.Config.LoginUri) {
+			if toa.isLoginRequest(req) {
 				redirectUrl = host
 			}
 		}
