@@ -342,7 +342,7 @@ func (toa *TraefikOidcAuth) handleCallback(rw http.ResponseWriter, req *http.Req
 	// The state is encrypted, so it was issued by this middleware, but the url in it may still come from the
 	// request that started the flow (eg. its X-Forwarded-Host). Only follow it to this host or an allowed uri.
 	if redirectUrl != "" && !toa.isAllowedStateRedirect(req, state.Action, redirectUrl) {
-		toa.logger.Log(logging.LevelWarn, "Ignoring the redirect url in the state because it is not on this host: %s", redirectUrl)
+		toa.logger.Log(logging.LevelWarn, "Ignoring the redirect url in the state because it is neither on this host, nor on the SessionCookie.Domain, nor in the valid post login/logout redirect uris: %s", redirectUrl)
 		redirectUrl = ""
 	}
 
@@ -514,9 +514,17 @@ func (toa *TraefikOidcAuth) handleCallback(rw http.ResponseWriter, req *http.Req
 }
 
 // isAllowedStateRedirect reports whether the callback may redirect to redirectUrl from the OIDC state: a url on
-// the host of the callback request, the configured post login/logout redirect uri, or one of the valid ones.
+// the host of the callback request or a host the session cookie is valid for, the configured post login/logout
+// redirect uri, or one of the valid ones.
 func (toa *TraefikOidcAuth) isAllowedStateRedirect(req *http.Request, action string, redirectUrl string) bool {
-	if utils.IsSameOriginOrRelative(redirectUrl, utils.GetFullHost(req)) {
+	fullHost := utils.GetFullHost(req)
+	if utils.IsSameOriginOrRelative(redirectUrl, fullHost) {
+		return true
+	}
+
+	// With an absolute CallbackUri on a dedicated host (eg. auth.example.com), the apps it protects are on other
+	// hosts, which share the session through SessionCookie.Domain. The session is only usable on those hosts anyway.
+	if toa.Config.SessionCookie != nil && utils.IsOnCookieDomain(redirectUrl, fullHost, toa.Config.SessionCookie.Domain) {
 		return true
 	}
 

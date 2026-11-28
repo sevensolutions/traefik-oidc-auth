@@ -421,3 +421,36 @@ func TestIsSameOriginOrRelative(t *testing.T) {
 		}
 	}
 }
+
+func TestIsOnCookieDomain(t *testing.T) {
+	cases := []struct {
+		url    string
+		domain string
+		want   bool
+	}{
+		{url: "https://esphome.example.com/", domain: ".example.com", want: true},
+		{url: "https://esphome.example.com/?q=kit", domain: "example.com", want: true},
+		{url: "https://a.b.example.com/page", domain: ".example.com", want: true},
+		{url: "https://example.com/", domain: ".example.com", want: true},
+		{url: "https://ESPHOME.Example.com/", domain: ".EXAMPLE.com", want: true},
+		{url: "https://esphome.example.com:8443/", domain: ".example.com", want: true},
+		{url: "https://evil.com/", domain: ".example.com", want: false},
+		{url: "https://evilexample.com/", domain: ".example.com", want: false},
+		{url: "https://example.com.evil.com/", domain: ".example.com", want: false},
+		{url: "https://esphome.example.com@evil.com/", domain: ".example.com", want: false},
+		{url: "https://evil.com@esphome.example.com/", domain: ".example.com", want: false},
+		{url: "http://esphome.example.com/", domain: ".example.com", want: false},
+		{url: "//esphome.example.com/", domain: ".example.com", want: false},
+		{url: "/page", domain: ".example.com", want: false},
+		{url: "https://esphome.example.com/\t/", domain: ".example.com", want: false},
+		{url: "javascript:alert(1)", domain: ".example.com", want: false},
+		{url: "https://esphome.example.com/", domain: "", want: false},
+		{url: "https://esphome.example.com/", domain: ".", want: false},
+	}
+
+	for _, tc := range cases {
+		if got := IsOnCookieDomain(tc.url, "https://auth.example.com", tc.domain); got != tc.want {
+			t.Errorf("IsOnCookieDomain(%q, %q)=%v, want %v", tc.url, tc.domain, got, tc.want)
+		}
+	}
+}

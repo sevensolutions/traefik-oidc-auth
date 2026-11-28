@@ -121,7 +121,7 @@ When `CheckOnEveryRequest` is enabled, this will greatly increase the hit rate o
 | Name | Required | Type | Default | Description |
 |---|---|---|---|---|
 | `Path` | no | `string` | `/` | The path to which the cookie should be assigned to. |
-| `Domain` | no | `string` | *none* | An optional domain to which the cookie should be assigned to. See [Callback URLs](./callback-uri.md) for examples. |
+| `Domain` | no | `string` | *none* | An optional domain to which the cookie should be assigned to. After login, the user may also be sent back to any host on this domain. See [Callback URLs](./callback-uri.md#returning-to-the-app-after-login) for examples. |
 | `Secure` | no | `bool` | `true` | Whether the cookie should be marked secure. |
 | `HttpOnly` | no | `bool` | `true` | Whether the cookie should be marked http-only. |
 | `SameSite` | no | `string` | `default` | Can be one of `default`, `none`, `lax`, `strict`. |
