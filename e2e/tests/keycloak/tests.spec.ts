@@ -1101,6 +1101,55 @@ http:
   });
 }
 
+// Issue #306: an absolute CallbackUri on a dedicated auth host, protecting apps on sibling hosts which share the
+// session cookie through SessionCookie.Domain. Chromium resolves every *.localhost host to the loopback address.
+test("test login with an absolute callback uri on another host returns to the app", async ({ page }) => {
+  await configureTraefik(`
+http:
+  services:
+    whoami:
+      loadBalancer:
+        servers:
+          - url: http://whoami:80
+
+  middlewares:
+    oidc-auth:
+      plugin:
+        traefik-oidc-auth:
+          LogLevel: DEBUG
+          CallbackUri: "http://auth.example.localhost:9080/oidc/callback"
+          SessionCookie:
+            Domain: ".example.localhost"
+          Provider:
+            Url: "\${PROVIDER_URL_HTTP}"
+            ClientId: "\${CLIENT_ID}"
+            ClientSecret: "\${CLIENT_SECRET}"
+            UsePkce: false
+
+  routers:
+    auth:
+      entryPoints: ["web"]
+      rule: "Host(\`auth.example.localhost\`)"
+      service: noop@internal
+      middlewares: ["oidc-auth@file"]
+    whoami:
+      entryPoints: ["web"]
+      rule: "HostRegexp(\`.+\`)"
+      service: whoami
+      middlewares: ["oidc-auth@file"]
+`);
+
+  await expectGotoOkay(page, "http://app.example.localhost:9080/page?q=kit");
+
+  const response = await login(page, "admin", "admin", "http://auth.example.localhost:9080/oidc/callback**");
+
+  expect(response.status()).toBe(302);
+  expect(response.headers()["location"]).toBe("http://app.example.localhost:9080/page?q=kit");
+
+  await expect(page).toHaveURL("http://app.example.localhost:9080/page?q=kit");
+  await expect(page.locator("body")).toContainText("Host: app.example.localhost:9080");
+});
+
 // Both ways a callback restarts the login carry the redirect url of the state over into the new one.
 const restartingCallbacks = [
   { name: "authentication_expired", query: "error=temporarily_unavailable&error_description=authentication_expired" },
