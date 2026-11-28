@@ -286,3 +286,21 @@ func TestHandleCallback_AbsoluteCallbackUriOnOtherHostReturnsToApp(t *testing.T)
 		t.Fatalf("status=%d Location=%q, want the page that started the login", rw.Code, location)
 	}
 }
+
+func TestHandleCallback_LoginIgnoresRedirectUrlOutsideSessionCookieDomain(t *testing.T) {
+	server := newTokenTestServer(t)
+
+	for _, redirectUrl := range []string{"https://evil.example.org/", "https://example.com.evil.example.org/", "http://esphome.example.com/"} {
+		t.Run(redirectUrl, func(t *testing.T) {
+			toa := newCallbackTestAuth(t, false, server.URL+"/token", server.URL+"/introspect")
+			toa.Config.SessionCookie.Domain = ".example.com"
+			state := &oidc.OidcState{Action: "Login", RedirectUrl: redirectUrl}
+
+			rw := callbackWithState(t, toa, state, "code=abc", "")
+
+			if location := rw.Header().Get("Location"); location != "https://app.example.com/" {
+				t.Fatalf("status=%d Location=%q, want the post login redirect uri", rw.Code, location)
+			}
+		})
+	}
+}

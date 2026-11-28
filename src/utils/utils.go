@@ -149,29 +149,66 @@ func EnsureAbsoluteUrl(req *http.Request, url string) string {
 // IsSameOriginOrRelative reports whether rawUrl is safe to redirect to: a path on this host, or an
 // absolute url with the same scheme and host as fullHost (eg. "https://app.example.com", see GetFullHost).
 func IsSameOriginOrRelative(rawUrl string, fullHost string) bool {
-	// Browsers drop tabs and newlines from urls and treat "\" like "/", so eg. "/\t/evil.com" and
-	// "/\evil.com" would both end up as the protocol-relative "//evil.com".
-	for _, r := range rawUrl {
-		if r < 0x20 || r == 0x7f || r == '\\' {
-			return false
-		}
+	if hasUnsafeUrlCharacters(rawUrl) {
+		return false
 	}
 
 	if strings.HasPrefix(rawUrl, "/") {
 		return !strings.HasPrefix(rawUrl, "//")
 	}
 
-	u, err := url.Parse(rawUrl)
-	if err != nil || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
+	u, origin, ok := parseRedirectUrlAndOrigin(rawUrl, fullHost)
+	if !ok {
 		return false
+	}
+
+	return u.Scheme == origin.Scheme && strings.EqualFold(u.Host, origin.Host)
+}
+
+// IsOnCookieDomain reports whether rawUrl is an absolute url with the same scheme as fullHost (see GetFullHost)
+// on a host the cookie domain (eg. ".example.com" or "example.com") is valid for: the domain itself or any of its
+// subdomains, on any port, just like a browser sends a cookie with that Domain attribute.
+func IsOnCookieDomain(rawUrl string, fullHost string, cookieDomain string) bool {
+	domain := strings.ToLower(strings.TrimPrefix(cookieDomain, "."))
+	if domain == "" || hasUnsafeUrlCharacters(rawUrl) {
+		return false
+	}
+
+	u, origin, ok := parseRedirectUrlAndOrigin(rawUrl, fullHost)
+	if !ok || u.Scheme != origin.Scheme {
+		return false
+	}
+
+	host := strings.ToLower(u.Hostname())
+	return host == domain || strings.HasSuffix(host, "."+domain)
+}
+
+// Browsers drop tabs and newlines from urls and treat "\" like "/", so eg. "/\t/evil.com" and
+// "/\evil.com" would both end up as the protocol-relative "//evil.com".
+func hasUnsafeUrlCharacters(rawUrl string) bool {
+	for _, r := range rawUrl {
+		if r < 0x20 || r == 0x7f || r == '\\' {
+			return true
+		}
+	}
+	return false
+}
+
+// parseRedirectUrlAndOrigin parses an absolute http(s) redirect url without user-info, and the origin to compare
+// it with. Both schemes are returned in lower case.
+func parseRedirectUrlAndOrigin(rawUrl string, fullHost string) (*url.URL, *url.URL, bool) {
+	u, err := url.Parse(rawUrl)
+	if err != nil || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, nil, false
 	}
 
 	origin, err := url.Parse(fullHost)
 	if err != nil {
-		return false
+		return nil, nil, false
 	}
+	origin.Scheme = strings.ToLower(origin.Scheme)
 
-	return u.Scheme == strings.ToLower(origin.Scheme) && strings.EqualFold(u.Host, origin.Host)
+	return u, origin, true
 }
 
 func ParseBigInt(s string) (*big.Int, error) {

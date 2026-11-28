@@ -47,7 +47,30 @@ If you are protecting many different subdomains that share parent domain (for ex
           Scopes: ["openid", "profile", "email"]
 ```
 
-This is not required, but is a performance optimization.
+This lets the session be reused across those subdomains, and it also tells the plugin where it may send the user back after logging in (see below).
+
+### Returning to the app after login
+
+After the identity provider calls back, the plugin redirects the user to the page that started the login. Because the page's url is taken from the request (eg. its `X-Forwarded-Host` header), it's only followed when it's on one of these:
+
+- the host of the callback itself,
+- a host the session cookie is valid for, ie. `SessionCookie.Domain` or any of its subdomains, using the same scheme (`http`/`https`) as the callback,
+- `PostLoginRedirectUri`, or one of the [`ValidPostLoginRedirectUris`](./middleware-configuration.md#redirect-uri-wildcards).
+
+Otherwise a warning is logged (*Ignoring the redirect url in the state because ...*) and the user is sent to `PostLoginRedirectUri`, or the root of the callback host if it isn't set.
+
+So with an absolute `CallbackUri`, either set `SessionCookie.Domain` as shown above, or, if the protected apps don't share a parent domain, list them in `ValidPostLoginRedirectUris`:
+
+```yml
+CallbackUri: "https://login.example.com/oidc/callback"
+# Requires TOA_ENABLE_REDIRECT_URI_WILDCARDS=true on the Traefik process
+ValidPostLoginRedirectUris:
+  - "https://*.example.org/*"
+```
+
+:::note
+Version 0.24.0 only followed urls on the host of the callback, so with an absolute `CallbackUri` on another host, the user always ended up on the callback host after logging in ([#306](https://github.com/sevensolutions/traefik-oidc-auth/issues/306)).
+:::
 
 ### Full working example for local development
 ```yml
