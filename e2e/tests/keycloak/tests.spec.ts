@@ -2,6 +2,7 @@ import { test, expect, Page, Response } from "@playwright/test";
 import * as dockerCompose from "docker-compose";
 import { configureTraefik } from "../../utils";
 import fs from "fs";
+import http from "http";
 import path from "path";
 
 //-----------------------------------------------------------------------------
@@ -504,6 +505,65 @@ http:
 
   const authHeaderExists = await page.locator(`text=Authorization: Bearer: ey`).isVisible();
   expect(authHeaderExists).toBeTruthy();
+});
+
+test("bypass rule with path matcher does not match non-canonical paths", async () => {
+  await configureTraefik(`
+http:
+  services:
+    whoami:
+      loadBalancer:
+        servers:
+          - url: http://whoami:80
+
+  middlewares:
+    oidc-auth:
+      plugin:
+        traefik-oidc-auth:
+          LogLevel: DEBUG
+          Provider:
+            Url: "\${PROVIDER_URL_HTTP}"
+            ClientId: "\${CLIENT_ID}"
+            ClientSecret: "\${CLIENT_SECRET}"
+            UsePkce: false
+          BypassAuthenticationRule: "PathPrefix(\`/public/\`)"
+
+  routers:
+    whoami-unsanitized:
+      entryPoints: ["web-unsanitized"]
+      rule: "HostRegexp(\`.+\`)"
+      service: whoami
+      middlewares: ["oidc-auth@file"]
+`);
+
+  // Browsers and Playwright normalize "../" and "%2e%2e" in URLs, so send raw requests instead.
+  // The web-unsanitized entrypoint has sanitizePath=false, so these paths reach the plugin as-is.
+
+  // Control: a canonical public path is still forwarded without authentication.
+  const publicResponse = await rawGet(9081, "/public/index.html");
+  expect(publicResponse.status).toBe(200);
+  expect(publicResponse.body).toContain("GET /public/index.html");
+
+  // Control: a protected path requires authentication.
+  expect((await rawGet(9081, "/admin/secret.txt")).status).toBe(401);
+
+  // Paths an upstream may resolve to /admin/secret.txt must not be treated as public.
+  // Note: If the plugin wrongly bypasses authentication, whoami answers with 200 or with a 307
+  // redirect to the cleaned path (Go's ServeMux), so anything other than 401 means a bypass.
+  const traversalPaths = [
+    "/public/../admin/secret.txt",
+    "/public/%2e%2e/admin/secret.txt",
+    "/public/..;/admin/secret.txt",
+    "/public/..%3b/admin/secret.txt",
+    "/public%2f..%2fadmin/secret.txt",
+  ];
+
+  for (const traversalPath of traversalPaths) {
+    const response = await rawGet(9081, traversalPath);
+
+    expect(response.status, `expected ${traversalPath} to require authentication`).toBe(401);
+    expect(response.body).not.toContain("GET /");
+  }
 });
 
 test("external authentication", async ({ page }) => {
@@ -1101,6 +1161,55 @@ http:
   });
 }
 
+// Issue #306: an absolute CallbackUri on a dedicated auth host, protecting apps on sibling hosts which share the
+// session cookie through SessionCookie.Domain. Chromium resolves every *.localhost host to the loopback address.
+test("test login with an absolute callback uri on another host returns to the app", async ({ page }) => {
+  await configureTraefik(`
+http:
+  services:
+    whoami:
+      loadBalancer:
+        servers:
+          - url: http://whoami:80
+
+  middlewares:
+    oidc-auth:
+      plugin:
+        traefik-oidc-auth:
+          LogLevel: DEBUG
+          CallbackUri: "http://auth.example.localhost:9080/oidc/callback"
+          SessionCookie:
+            Domain: ".example.localhost"
+          Provider:
+            Url: "\${PROVIDER_URL_HTTP}"
+            ClientId: "\${CLIENT_ID}"
+            ClientSecret: "\${CLIENT_SECRET}"
+            UsePkce: false
+
+  routers:
+    auth:
+      entryPoints: ["web"]
+      rule: "Host(\`auth.example.localhost\`)"
+      service: noop@internal
+      middlewares: ["oidc-auth@file"]
+    whoami:
+      entryPoints: ["web"]
+      rule: "HostRegexp(\`.+\`)"
+      service: whoami
+      middlewares: ["oidc-auth@file"]
+`);
+
+  await expectGotoOkay(page, "http://app.example.localhost:9080/page?q=kit");
+
+  const response = await login(page, "admin", "admin", "http://auth.example.localhost:9080/oidc/callback**");
+
+  expect(response.status()).toBe(302);
+  expect(response.headers()["location"]).toBe("http://app.example.localhost:9080/page?q=kit");
+
+  await expect(page).toHaveURL("http://app.example.localhost:9080/page?q=kit");
+  await expect(page.locator("body")).toContainText("Host: app.example.localhost:9080");
+});
+
 // Both ways a callback restarts the login carry the redirect url of the state over into the new one.
 const restartingCallbacks = [
   { name: "authentication_expired", query: "error=temporarily_unavailable&error_description=authentication_expired" },
@@ -1188,6 +1297,19 @@ http:
 //-----------------------------------------------------------------------------
 // Helper functions
 //-----------------------------------------------------------------------------
+
+function rawGet(port: number, rawPath: string): Promise<{ status: number, body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: "localhost", port, path: rawPath, method: "GET" }, res => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", chunk => body += chunk);
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
 
 async function login(page: Page, username: string, password: string, waitForUrl: string): Promise<Response> {
   await page.getByRole("textbox", { name: 'Username or email' }).fill(username);

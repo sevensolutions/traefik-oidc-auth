@@ -230,3 +230,77 @@ func TestHandleCallback_StateIssuedForSpoofedForwardedHostDoesNotRedirectThere(t
 		t.Fatalf("RedirectUrl=%q in the new state, want it dropped", newState.RedirectUrl)
 	}
 }
+
+// Issue #306: with an absolute CallbackUri on a dedicated host (eg. auth.example.com) protecting apps on sibling
+// hosts, the callback never runs on the host of the app. The full login flow still has to end up back on the page
+// that started it.
+func TestHandleCallback_AbsoluteCallbackUriOnOtherHostReturnsToApp(t *testing.T) {
+	server := newTokenTestServer(t)
+	toa := newCallbackTestAuth(t, false, server.URL+"/token", server.URL+"/introspect")
+	toa.Config.PostLoginRedirectUri = ""
+	toa.Config.SessionCookie.Domain = ".example.com"
+	callbackUrl, err := url.Parse("https://auth.example.com/oidc/callback")
+	if err != nil {
+		t.Fatal(err)
+	}
+	toa.CallbackURL = callbackUrl
+
+	// 1. The app starts the login and goes through the callback host first, to set the browser binding cookie there.
+	loginRw := httptest.NewRecorder()
+	loginReq := httptest.NewRequest("GET", "https://esphome.example.com/?q=kit", nil)
+	loginReq.RequestURI = "/?q=kit" // as on a real server, not the absolute url httptest puts there
+	toa.handleLogin(loginRw, loginReq, false, "")
+
+	viaCallback := loginRw.Header().Get("Location")
+	if !strings.HasPrefix(viaCallback, "https://auth.example.com/oidc/callback?") {
+		t.Fatalf("precondition: Location=%q, want the callback host", viaCallback)
+	}
+
+	// 2. The callback host binds the browser and redirects to the identity provider.
+	redirectThenLoginRw := httptest.NewRecorder()
+	toa.handleCallback(redirectThenLoginRw, httptest.NewRequest("GET", viaCallback, nil))
+
+	loginState := decodeStateFromLocation(t, toa.Config.Secret, redirectThenLoginRw.Header().Get("Location"))
+	if loginState.Action != "Login" {
+		t.Fatalf("precondition: status=%d Action=%q, want a redirect to the identity provider", redirectThenLoginRw.Code, loginState.Action)
+	}
+	if loginState.RedirectUrl != "https://esphome.example.com/?q=kit" {
+		t.Fatalf("RedirectUrl=%q in the login state, want the page that started the login", loginState.RedirectUrl)
+	}
+	bindingCookie := findCookie(redirectThenLoginRw, getBrowserBindingCookieName(toa.Config))
+	if bindingCookie == nil {
+		t.Fatal("precondition: no browser binding cookie was set")
+	}
+
+	// 3. The identity provider redirects back to the callback host, which has to send the user back to the app.
+	stateB64, err := oidc.EncodeState(loginState, toa.Config.Secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rw := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "https://auth.example.com/oidc/callback?code=abc&state="+url.QueryEscape(stateB64), nil)
+	req.AddCookie(&http.Cookie{Name: bindingCookie.Name, Value: bindingCookie.Value})
+	toa.handleCallback(rw, req)
+
+	if location := rw.Header().Get("Location"); rw.Code != http.StatusFound || location != "https://esphome.example.com/?q=kit" {
+		t.Fatalf("status=%d Location=%q, want the page that started the login", rw.Code, location)
+	}
+}
+
+func TestHandleCallback_LoginIgnoresRedirectUrlOutsideSessionCookieDomain(t *testing.T) {
+	server := newTokenTestServer(t)
+
+	for _, redirectUrl := range []string{"https://evil.example.org/", "https://example.com.evil.example.org/", "http://esphome.example.com/"} {
+		t.Run(redirectUrl, func(t *testing.T) {
+			toa := newCallbackTestAuth(t, false, server.URL+"/token", server.URL+"/introspect")
+			toa.Config.SessionCookie.Domain = ".example.com"
+			state := &oidc.OidcState{Action: "Login", RedirectUrl: redirectUrl}
+
+			rw := callbackWithState(t, toa, state, "code=abc", "")
+
+			if location := rw.Header().Get("Location"); location != "https://app.example.com/" {
+				t.Fatalf("status=%d Location=%q, want the post login redirect uri", rw.Code, location)
+			}
+		})
+	}
+}

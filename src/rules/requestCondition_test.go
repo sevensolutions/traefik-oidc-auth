@@ -272,3 +272,84 @@ func TestRequestConditionQueryRegexp(t *testing.T) {
 		t.Fail()
 	}
 }
+
+func TestRequestConditionPathRejectsAmbiguousPaths(t *testing.T) {
+	logger := logging.CreateLogger(logging.LevelDebug)
+
+	rules := []string{
+		"PathPrefix(`/public`)",
+		"PathRegexp(`^/public/`)",
+		"PathRegexp(`/public/`)",
+		"!PathPrefix(`/admin`)",
+		"PathPrefix(`/public`) || Header(`X-Internal`, `1`)",
+	}
+
+	ambiguous := []string{
+		"/public/../admin/secret.txt",
+		"/public/%2e%2e/admin/secret.txt",
+		"/public/%2E%2e/admin/secret.txt",
+		"/public/..;/admin/secret.txt",
+		"/public/..%3b/admin/secret.txt",
+		"/public/..;jsessionid=x/admin/secret.txt",
+		"/public/./../admin/secret.txt",
+		"/public%2f..%2fadmin/secret.txt",
+		"/public/..%5cadmin/secret.txt",
+		"/public/..\\admin/secret.txt",
+		"/public/%252e%252e/admin/secret.txt",
+	}
+
+	for _, r := range rules {
+		rule, err := ParseRequestCondition(r)
+		if err != nil {
+			t.Fatalf("failed to parse rule %s: %v", r, err)
+		}
+
+		for _, p := range ambiguous {
+			request, err := http.NewRequest(http.MethodGet, "http://test"+p, nil)
+			if err != nil {
+				t.Fatalf("failed to create request for %s: %v", p, err)
+			}
+
+			if rule.Match(logger, request) {
+				t.Errorf("rule %s must not match ambiguous path %s", r, p)
+			}
+		}
+	}
+}
+
+func TestRequestConditionPathAllowsCanonicalPaths(t *testing.T) {
+	logger := logging.CreateLogger(logging.LevelDebug)
+
+	rule, _ := ParseRequestCondition("PathPrefix(`/public`)")
+
+	paths := []string{
+		"/public",
+		"/public/",
+		"/public/index.html",
+		"/public/file..name.txt",
+		"/public/.well-known/foo",
+		"/public/page;jsessionid=abc",
+		"/public//double-slash",
+	}
+
+	for _, p := range paths {
+		request, _ := http.NewRequest(http.MethodGet, "http://test"+p, nil)
+
+		if !rule.Match(logger, request) {
+			t.Errorf("rule must match canonical path %s", p)
+		}
+	}
+}
+
+func TestRequestConditionNonPathRuleIgnoresPathShape(t *testing.T) {
+	logger := logging.CreateLogger(logging.LevelDebug)
+
+	rule, _ := ParseRequestCondition("Header(`X-Internal`, `1`)")
+
+	request, _ := http.NewRequest(http.MethodGet, "http://test/public/..;/admin", nil)
+	request.Header.Set("X-Internal", "1")
+
+	if !rule.Match(logger, request) {
+		t.Error("non-path rule must not be affected by the path shape")
+	}
+}

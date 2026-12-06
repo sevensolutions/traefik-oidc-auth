@@ -28,7 +28,7 @@ services:
       retries: 5
 
   traefik:
-    image: "traefik:v3.5.0"
+    image: "traefik:v3.8.0"
     ports:
       - "9080:80"
       - "8080:8080"

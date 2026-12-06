@@ -35,9 +35,10 @@ services:
       POSTGRES_PORT: 5432
 
   traefik:
-    image: "traefik:v3.5.0"
+    image: "traefik:v3.8.0"
     ports:
       - "9080:80"
+      - "9081:81" # web-unsanitized entrypoint (sanitizePath=false)
       - "9443:443"
       - "8080:8080"
     extra_hosts:
