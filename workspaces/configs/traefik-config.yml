@@ -7,6 +7,12 @@ entryPoints:
     address: :80
   websecure:
     address: :443
+  # Used by the e2e tests to send raw, non-normalized paths to the plugin.
+  # Do not use sanitizePath=false in production.
+  web-unsanitized:
+    address: :81
+    http:
+      sanitizePath: false
 
 # Enable API and dashboard
 api:

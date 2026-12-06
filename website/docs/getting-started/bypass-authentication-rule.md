@@ -44,6 +44,15 @@ The following rules are available:
 | <code>Query(&#96;apikey&#96;, &#96;1234&#96;)</code> | Match every request by a query parameter. Eg. `?apikey=1234` would match, `?apikey=4321` would not match. |
 | <code>QueryRegexp(&#96;apikey&#96;, &#96;^[0-9]+$&#96;)</code> | Match the specified query parameter against the given regex. |
 
+:::warning
+Path rules (`Path`, `PathPrefix`, `PathRegexp`) match the path as it is received by the middleware.
+To prevent path traversal tricks like `/public/../admin` or `/public/..;/admin` (which some upstream servers resolve to `/admin`),
+a rule containing a path matcher never matches a request whose path contains dot segments (`.`, `..`, also with path parameters like `..;`),
+backslashes or leftover percent-encoded separators (`%2e`, `%2f`, `%5c`, `%3b`). Such requests always require authentication.
+
+Prefer anchored regular expressions (eg. `^/public/`) for `PathRegexp` and keep Traefik's `sanitizePath` option enabled (the default).
+:::
+
 :::note
 In order to forward headers to the upstream service when authentication is bypassed the `IncludeWhen` option of that header needs to be set to `Always` or `Public`. 
 Otherwise the header will not be set, even if an existing session is present.

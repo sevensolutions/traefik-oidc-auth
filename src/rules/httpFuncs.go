@@ -70,6 +70,8 @@ func headerRegexpFunc(tree *requestConditionTree, values ...string) error {
 }
 
 func pathFunc(tree *requestConditionTree, values ...string) error {
+	tree.isPathMatcher = true
+
 	if len(values) != 1 {
 		return fmt.Errorf("Path-rule requires exactly one argument.")
 	}
@@ -90,6 +92,8 @@ func pathFunc(tree *requestConditionTree, values ...string) error {
 }
 
 func pathPrefixFunc(tree *requestConditionTree, values ...string) error {
+	tree.isPathMatcher = true
+
 	if len(values) != 1 {
 		return fmt.Errorf("PathPrefix-rule requires exactly one argument.")
 	}
@@ -110,6 +114,8 @@ func pathPrefixFunc(tree *requestConditionTree, values ...string) error {
 }
 
 func pathRegexpFunc(tree *requestConditionTree, values ...string) error {
+	tree.isPathMatcher = true
+
 	if len(values) != 1 {
 		return fmt.Errorf("PathRegexp-rule requires exactly one argument.")
 	}
