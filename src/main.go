@@ -81,14 +81,14 @@ func (toa *TraefikOidcAuth) EnsureOidcDiscovery() error {
 	return nil
 }
 
+// GetAbsoluteCallbackURL always returns a copy, so callers may modify it without
+// changing the configured callback URL (#312).
 func (toa *TraefikOidcAuth) GetAbsoluteCallbackURL(req *http.Request) *url.URL {
-	if utils.UrlIsAbsolute(toa.CallbackURL) {
-		return toa.CallbackURL
-	} else {
-		abs := *toa.CallbackURL
+	abs := *toa.CallbackURL
+	if !utils.UrlIsAbsolute(&abs) {
 		utils.FillHostSchemeFromRequest(req, &abs)
-		return &abs
 	}
+	return &abs
 }
 
 func (toa *TraefikOidcAuth) isCallbackRequest(req *http.Request) bool {
