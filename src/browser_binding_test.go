@@ -288,3 +288,64 @@ func TestNeedsDoubleRedirect(t *testing.T) {
 		})
 	}
 }
+
+// Regression test for #312: the double redirect must not leak its query into the configured callback URL.
+func TestDoubleRedirect_DoesNotMutateAbsoluteCallbackURL(t *testing.T) {
+	for _, usePkce := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pkce_%v", usePkce), func(t *testing.T) {
+			toa := newPkceTestAuth(t)
+			toa.Config.Provider.UsePkceBool = usePkce
+
+			callback, err := url.Parse("https://login.example.com/oidc/callback")
+			if err != nil {
+				t.Fatal(err)
+			}
+			toa.CallbackURL = callback
+
+			for i := 0; i < 2; i++ {
+				// First hop: app host -> shared callback host, carrying its own state.
+				rw := httptest.NewRecorder()
+				req := httptest.NewRequest("GET", "https://app.example.com/page", nil)
+				req.Header.Set("X-Forwarded-Proto", "https")
+
+				if !toa.needsDoubleRedirect(req) {
+					t.Fatal("expected a double redirect")
+				}
+				toa.doubleRedirectToProvider(rw, req, "https://app.example.com/page", false)
+
+				firstHop, err := url.Parse(rw.Header().Get("Location"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := firstHop.Scheme + "://" + firstHop.Host + firstHop.Path; got != "https://login.example.com/oidc/callback" {
+					t.Fatalf("first hop went to %q", got)
+				}
+				if state := decodeStateFromLocation(t, toa.Config.Secret, firstHop.String()); state.Action != "RedirectThenLogin" {
+					t.Fatalf("first hop action=%q", state.Action)
+				}
+
+				if toa.CallbackURL.RawQuery != "" || toa.CallbackURL.String() != "https://login.example.com/oidc/callback" {
+					t.Fatalf("configured callback URL was mutated: %q", toa.CallbackURL.String())
+				}
+
+				// Second hop: callback host -> provider, with the exact registered redirect_uri.
+				rw = httptest.NewRecorder()
+				req = httptest.NewRequest("GET", firstHop.String(), nil)
+				req.Header.Set("X-Forwarded-Proto", "https")
+
+				toa.redirectToProvider(rw, req, "https://app.example.com/page", false)
+
+				authUrl, err := url.Parse(rw.Header().Get("Location"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := authUrl.Query().Get("redirect_uri"); got != "https://login.example.com/oidc/callback" {
+					t.Fatalf("iteration %d: redirect_uri=%q", i, got)
+				}
+				if state := decodeStateFromLocation(t, toa.Config.Secret, authUrl.String()); state.Action != "Login" {
+					t.Fatalf("authorization state action=%q", state.Action)
+				}
+			}
+		})
+	}
+}
