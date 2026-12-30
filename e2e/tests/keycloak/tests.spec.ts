@@ -1294,6 +1294,139 @@ http:
   });
 }
 
+// Issue #314: with rotating refresh tokens and reuse protection (Kanidm revokes the
+// whole session on reuse; Keycloak rejects the old token with invalid_grant), many
+// parallel requests on an expired access token must only refresh once and keep the
+// session alive.
+test("concurrent requests refresh an expired token only once with refresh token rotation", async ({ browser }) => {
+  test.setTimeout(120000);
+
+  await configureTraefik(`
+http:
+  services:
+    whoami:
+      loadBalancer:
+        servers:
+          - url: http://whoami:80
+
+  middlewares:
+    oidc-auth:
+      plugin:
+        traefik-oidc-auth:
+          LogLevel: DEBUG
+          TokenValidation: "AccessToken"
+          Provider:
+            Url: "\${PROVIDER_URL_HTTP}"
+            ClientId: "\${CLIENT_ID}"
+            ClientSecret: "\${CLIENT_SECRET}"
+            UsePkce: false
+
+  routers:
+    whoami:
+      entryPoints: ["web"]
+      rule: "Host(\`localhost\`)"
+      service: whoami
+      middlewares: ["oidc-auth@file"]
+`);
+
+  // Enable Keycloak refresh-token rotation + reuse revocation for the realm.
+  const adminTokenRes = await fetch("http://localhost:8000/realms/master/protocol/openid-connect/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "password",
+      client_id: "admin-cli",
+      username: "admin",
+      password: "admin"
+    })
+  });
+  const adminToken = (await adminTokenRes.json()).access_token as string;
+  const adminHeaders = { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" };
+  const realmUrl = "http://localhost:8000/admin/realms/master";
+  const origRealm = await (await fetch(realmUrl, { headers: adminHeaders })).json();
+
+  const context = await browser.newContext({ ignoreHTTPSErrors: true });
+
+  const doRawGet = (cookieHeader: string): Promise<{ status: number; setCookies: string[] }> =>
+    new Promise((resolve, reject) => {
+      const req = http.request({
+        host: "localhost",
+        port: 9080,
+        path: "/",
+        method: "GET",
+        headers: { Cookie: cookieHeader }
+      }, res => {
+        res.resume();
+        res.on("end", () => resolve({
+          status: res.statusCode ?? 0,
+          setCookies: (res.headers["set-cookie"] as string[]) ?? []
+        }));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+
+  try {
+    const realmWithRotation = { ...origRealm, revokeRefreshToken: true, refreshTokenMaxReuse: 0, accessTokenLifespan: 4 };
+    const putRes = await fetch(realmUrl, { method: "PUT", headers: adminHeaders, body: JSON.stringify(realmWithRotation) });
+    expect(putRes.status).toBe(204);
+
+    const page = await context.newPage();
+    await expectGotoOkay(page, "http://localhost:9080");
+    const loginResponse = await login(page, "admin", "admin", "http://localhost:9080");
+    expect(loginResponse.status()).toBe(200);
+
+    // Wait until the 4s access token has expired so every request with the old
+    // cookie independently decides it must refresh.
+    await new Promise(r => setTimeout(r, 5000));
+
+    const jar = new Map<string, string>();
+    for (const c of await context.cookies("http://localhost:9080")) {
+      if (c.name.startsWith("TraefikOidcAuth")) jar.set(c.name, c.value);
+    }
+    const initialCookieHeader = Array.from(jar.entries()).map(([k, v]) => `${k}=${v}`).join("; ");
+    expect(jar.size).toBeGreaterThan(0);
+
+    // 24 parallel requests carrying the same old session cookie, plus 4 stragglers
+    // still carrying it shortly after the first wave finishes.
+    const parallel = await Promise.all(Array.from({ length: 24 }, () => doRawGet(initialCookieHeader)));
+    await new Promise(r => setTimeout(r, 100));
+    const stragglers = await Promise.all(Array.from({ length: 4 }, () => doRawGet(initialCookieHeader)));
+    const all = [...parallel, ...stragglers];
+
+    for (const r of all) {
+      expect(r.status).toBe(200);
+      for (const sc of r.setCookies) {
+        if (sc.startsWith("TraefikOidcAuth.") || sc.startsWith("TraefikOidcAuth=")) {
+          expect(sc.toLowerCase()).not.toContain("max-age=0");
+        }
+      }
+    }
+
+    // Apply Set-Cookie headers like a browser cookie jar and confirm the session
+    // still works afterwards (no SSO session revocation at the IdP either).
+    for (const r of all) {
+      for (const sc of r.setCookies) {
+        const first = sc.split(";")[0];
+        const eq = first.indexOf("=");
+        const name = first.slice(0, eq).trim();
+        const value = first.slice(eq + 1).trim();
+        if (name.startsWith("TraefikOidcAuth")) {
+          if (!value || sc.toLowerCase().includes("max-age=0")) jar.delete(name);
+          else jar.set(name, value);
+        }
+      }
+    }
+    const finalCookieHeader = Array.from(jar.entries()).map(([k, v]) => `${k}=${v}`).join("; ");
+    const after = await doRawGet(finalCookieHeader);
+    expect(after.status).toBe(200);
+  }
+  finally {
+    await fetch(realmUrl, { method: "PUT", headers: adminHeaders, body: JSON.stringify(origRealm) });
+    await context.close();
+  }
+});
+
 //-----------------------------------------------------------------------------
 // Helper functions
 //-----------------------------------------------------------------------------
